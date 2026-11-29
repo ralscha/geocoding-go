@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/edsrzf/mmap-go"
 )
@@ -43,17 +44,19 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // DB owns a read-only mapping. Close waits for active queries; callers must not
 // modify or truncate the underlying file. Publish a new path for each rebuild.
 type DB struct {
-	mu       sync.RWMutex
-	data     mmap.MMap
-	sections [sectionCount][]byte
-	count    uint32
-	closed   bool
+	mu        sync.RWMutex
+	data      mmap.MMap
+	sections  [sectionCount][]byte
+	count     uint32
+	createdAt *time.Time
+	closed    bool
 }
 type Stats struct {
-	Features     uint32 `json:"features"`
-	Terms        int    `json:"terms"`
-	Bytes        int    `json:"bytes"`
-	SpatialNodes int    `json:"spatial_nodes"`
+	CreatedAt    *time.Time `json:"created_at"`
+	Features     uint32     `json:"features"`
+	Terms        int        `json:"terms"`
+	Bytes        int        `json:"bytes"`
+	SpatialNodes int        `json:"spatial_nodes"`
 }
 
 type contextWriter struct {
@@ -109,7 +112,12 @@ func (db *DB) Close() error {
 func (db *DB) Stats() Stats {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	return Stats{db.count, len(db.sections[sTerms]) / termSize, len(db.data), len(db.sections[sTree]) / treeNodeSize}
+	var created *time.Time
+	if db.createdAt != nil {
+		t := *db.createdAt
+		created = &t
+	}
+	return Stats{CreatedAt: created, Features: db.count, Terms: len(db.sections[sTerms]) / termSize, Bytes: len(db.data), SpatialNodes: len(db.sections[sTree]) / treeNodeSize}
 }
 func corrupt(s string) error        { return fmt.Errorf("geocode: corrupt database: %s", s) }
 func fits(off, n, size uint64) bool { return off <= size && n <= size-off }
@@ -126,6 +134,10 @@ func (db *DB) validate() error {
 		return corrupt("file size")
 	}
 	db.count = le.Uint32(h[12:])
+	if stamp := le.Uint64(h[184:192]); stamp != 0 {
+		t := time.Unix(int64(stamp), 0).UTC()
+		db.createdAt = &t
+	}
 	end := uint64(headerSize)
 	for i := range sectionCount {
 		off, n := le.Uint64(h[24+i*16:]), le.Uint64(h[32+i*16:])
@@ -385,7 +397,11 @@ func Build(path string, features []Feature) (err error) {
 }
 
 // BuildContext is Build with cancellation during validation and section writes.
-func BuildContext(ctx context.Context, path string, features []Feature) (err error) {
+func BuildContext(ctx context.Context, path string, features []Feature) error {
+	return buildAt(ctx, path, features, time.Now())
+}
+
+func buildAt(ctx context.Context, path string, features []Feature, created time.Time) (err error) {
 	if uint64(len(features)) > math.MaxUint32 {
 		return fmt.Errorf("geocode: too many features for format v%d", formatVersion)
 	}
@@ -422,6 +438,7 @@ func BuildContext(ctx context.Context, path string, features []Feature) (err err
 	copy(h[:8], formatMagic)
 	le.PutUint32(h[8:], formatVersion)
 	le.PutUint32(h[12:], uint32(len(features)))
+	le.PutUint64(h[184:192], uint64(created.Unix()))
 	writeSection := func(idx int, fn func(io.Writer) error) error {
 		if e := checkContext(ctx); e != nil {
 			return e

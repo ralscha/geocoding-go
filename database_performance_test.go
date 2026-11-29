@@ -1,11 +1,13 @@
 package geocode
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func performanceBuildFeatures() []Feature {
@@ -144,7 +146,7 @@ func TestBuildPerformanceSnapshot(t *testing.T) {
 	if path == "" {
 		t.Skip("set GEOCODE_BUILD_SNAPSHOT to write a comparison database")
 	}
-	if err := Build(path, performanceBuildFeatures()); err != nil {
+	if err := buildAt(context.Background(), path, performanceBuildFeatures(), time.Unix(1, 0)); err != nil {
 		t.Fatal(err)
 	}
 }

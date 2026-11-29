@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/pprof"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -25,7 +27,7 @@ var (
 	date    = "unknown"
 )
 
-const usage = "usage: geocode <import|search|reverse|serve|stats|version> [options]"
+const usage = "usage: geocode <import|search|reverse|serve|stats|info|version> [options]"
 
 func main() {
 	if err := run(); err != nil && !errors.Is(err, flag.ErrHelp) {
@@ -89,6 +91,7 @@ func run() error {
 		return output(stats)
 	case "search":
 		q := fs.String("q", "", "address or place name")
+		format := fs.String("format", "json", "search output: json or tsv")
 		limit := fs.Int("limit", 10, "maximum results")
 		prefix := fs.Bool("prefix", false, "complete the final token")
 		lat := fs.Float64("lat", math.NaN(), "nearby latitude for ranking")
@@ -109,7 +112,25 @@ func run() error {
 		if e != nil {
 			return e
 		}
-		return output(r)
+		switch *format {
+		case "json":
+			return output(r)
+		case "tsv":
+			w := csv.NewWriter(os.Stdout)
+			w.Comma = '\t'
+			if err := w.Write([]string{"osm_type", "osm_id", "display_name", "lat", "lon"}); err != nil {
+				return err
+			}
+			for _, hit := range r {
+				if err := w.Write([]string{hit.OSMType, strconv.FormatInt(hit.OSMID, 10), hit.DisplayName, strconv.FormatFloat(hit.Lat, 'f', -1, 64), strconv.FormatFloat(hit.Lon, 'f', -1, 64)}); err != nil {
+					return err
+				}
+			}
+			w.Flush()
+			return w.Error()
+		default:
+			return fmt.Errorf("unknown search format %q", *format)
+		}
 	case "reverse":
 		lat := fs.Float64("lat", math.NaN(), "latitude (required)")
 		lon := fs.Float64("lon", math.NaN(), "longitude (required)")
@@ -129,7 +150,7 @@ func run() error {
 			return e
 		}
 		return output(r)
-	case "stats":
+	case "info", "stats":
 		verify := fs.Bool("verify", false, "verify all section checksums and postings")
 		if e := fs.Parse(os.Args[2:]); e != nil {
 			return e
