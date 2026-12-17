@@ -63,7 +63,7 @@ tasks:
 
   vuln:
     desc: Check reachable code for known vulnerabilities
-    cmds: [go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...]
+    cmds: [go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...]
 
   workflow:check:
     desc: Validate GitHub Actions with actionlint

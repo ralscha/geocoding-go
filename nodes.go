@@ -21,8 +21,8 @@ type nodeEntry struct {
 	lat, lon int32
 }
 type nodeRun struct {
-	path        string
-	first, last int64
+	path string
+	last int64
 }
 type nodeCollector struct {
 	dir   string
@@ -52,8 +52,17 @@ func (c *nodeCollector) flush() error {
 	if !sort.SliceIsSorted(c.buf, func(i, j int) bool { return c.buf[i].id < c.buf[j].id }) {
 		sort.Slice(c.buf, func(i, j int) bool { return c.buf[i].id < c.buf[j].id })
 	}
+	// Extend a sorted run in place. Ordered extracts need a single file
+	// regardless of the number of flushes.
+	j := len(c.runs) - 1
+	extend := j >= 0 && c.buf[0].id > c.runs[j].last
 	path := filepath.Join(c.dir, fmt.Sprintf("nodes-%06d.run", len(c.runs)))
-	f, e := os.Create(path)
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	if extend {
+		path = c.runs[j].path
+		flags = os.O_WRONLY | os.O_APPEND
+	}
+	f, e := os.OpenFile(path, flags, 0600)
 	if e != nil {
 		return e
 	}
@@ -70,7 +79,13 @@ func (c *nodeCollector) flush() error {
 	if e = w.Flush(); e != nil {
 		return e
 	}
-	c.runs = append(c.runs, nodeRun{path, c.buf[0].id, c.buf[len(c.buf)-1].id})
+	if e = f.Close(); e != nil {
+		return e
+	}
+	if !extend {
+		c.runs = append(c.runs, nodeRun{path: path})
+	}
+	c.runs[len(c.runs)-1].last = c.buf[len(c.buf)-1].id
 	c.buf = c.buf[:0]
 	return nil
 }
@@ -121,6 +136,12 @@ func (c *nodeCollector) finish() (*nodeIndex, error) {
 		return nil, e
 	}
 	c.buf = nil
+	if c.count == 0 {
+		return &nodeIndex{}, nil
+	}
+	if len(c.runs) == 1 {
+		return openNodeIndex(c.runs[0].path)
+	}
 	path := filepath.Join(c.dir, "nodes.bin")
 	f, e := os.Create(path)
 	if e != nil {
@@ -128,72 +149,54 @@ func (c *nodeCollector) finish() (*nodeIndex, error) {
 	}
 	defer f.Close()
 	w := bufio.NewWriterSize(f, 1<<20)
-	ordered := true
-	for i := 1; i < len(c.runs); i++ {
-		if c.runs[i].first <= c.runs[i-1].last {
-			ordered = false
+
+	var files []*os.File
+	defer func() {
+		for _, f := range files {
+			f.Close()
+		}
+	}()
+	var h nodeHeap
+	for _, run := range c.runs {
+		r, err := os.Open(run.path)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, r)
+		br := bufio.NewReaderSize(r, 64<<10)
+		v, err := readNode(br)
+		if err != nil {
+			return nil, err
+		}
+		h = append(h, nodeMerge{v, br})
+	}
+	heap.Init(&h)
+	var previous int64
+	for len(h) > 0 {
+		v := h[0].entry
+		if v.id == previous {
+			return nil, fmt.Errorf("geocode: duplicate node %d", v.id)
+		}
+		previous = v.id
+		if e = writeNode(w, v); e != nil {
+			return nil, e
+		}
+		v, e = readNode(h[0].reader)
+		if e == io.EOF {
+			heap.Pop(&h)
+		} else if e != nil {
+			return nil, e
+		} else {
+			h[0].entry = v
+			heap.Fix(&h, 0)
 		}
 	}
-	if ordered {
-		for _, run := range c.runs {
-			r, err := os.Open(run.path)
-			if err != nil {
-				return nil, err
-			}
-			_, err = io.Copy(w, r)
-			r.Close()
-			if err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		var files []*os.File
-		defer func() {
-			for _, f := range files {
-				f.Close()
-			}
-		}()
-		var h nodeHeap
-		for _, run := range c.runs {
-			r, err := os.Open(run.path)
-			if err != nil {
-				return nil, err
-			}
-			files = append(files, r)
-			br := bufio.NewReaderSize(r, 64<<10)
-			v, err := readNode(br)
-			if err != nil {
-				return nil, err
-			}
-			h = append(h, nodeMerge{v, br})
-		}
-		heap.Init(&h)
-		var previous int64
-		for len(h) > 0 {
-			v := h[0].entry
-			if v.id == previous {
-				return nil, fmt.Errorf("geocode: duplicate node %d", v.id)
-			}
-			previous = v.id
-			if e = writeNode(w, v); e != nil {
-				return nil, e
-			}
-			v, e = readNode(h[0].reader)
-			if e == io.EOF {
-				heap.Pop(&h)
-			} else if e != nil {
-				return nil, e
-			} else {
-				h[0].entry = v
-				heap.Fix(&h, 0)
-			}
-		}
-		for _, source := range files {
-			if err := source.Close(); err != nil {
-				return nil, err
-			}
+	for _, source := range files {
+		if err := source.Close(); err != nil {
+			return nil, err
 		}
 	}
+	files = nil
 	if e = w.Flush(); e != nil {
 		return nil, e
 	}
@@ -205,9 +208,10 @@ func (c *nodeCollector) finish() (*nodeIndex, error) {
 			return nil, e
 		}
 	}
-	if c.count == 0 {
-		return &nodeIndex{}, nil
-	}
+	return openNodeIndex(path)
+}
+
+func openNodeIndex(path string) (*nodeIndex, error) {
 	r, e := os.Open(path)
 	if e != nil {
 		return nil, e
@@ -217,7 +221,7 @@ func (c *nodeCollector) finish() (*nodeIndex, error) {
 	if e != nil {
 		return nil, e
 	}
-	idx := &nodeIndex{data: data}
+	idx := &nodeIndex{data: data, path: path, fences: make([]int64, 0, (len(data)+4095)/4096)}
 	for i := 0; i < len(data)/16; i += 256 {
 		idx.fences = append(idx.fences, int64(le.Uint64(data[i*16:])))
 	}
@@ -226,14 +230,20 @@ func (c *nodeCollector) finish() (*nodeIndex, error) {
 
 type nodeIndex struct {
 	data   mmap.MMap
+	path   string
 	fences []int64
 }
 
-func (n *nodeIndex) close() {
+func (n *nodeIndex) close() error {
 	if n.data != nil {
-		n.data.Unmap()
+		if err := n.data.Unmap(); err != nil {
+			return err
+		}
 		n.data = nil
+		n.fences = nil
+		return os.Remove(n.path)
 	}
+	return nil
 }
 func (n *nodeIndex) get(id int64) (Point, bool) {
 	if len(n.fences) == 0 {

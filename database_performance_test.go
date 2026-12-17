@@ -52,7 +52,7 @@ func TestFeatureWeights(t *testing.T) {
 	cache := make(map[string][]string)
 	weights := make(map[string]uint32)
 	for i, feature := range features {
-		featureWeights(feature, cache, weights)
+		featureWeights(metadataFields(&feature), feature.Aliases, cache, weights)
 		if !reflect.DeepEqual(weights, want[i]) {
 			t.Fatalf("feature %d weights = %v, want %v", i, weights, want[i])
 		}
@@ -88,13 +88,14 @@ func BenchmarkFeatureWeights(b *testing.B) {
 	cache := make(map[string][]string)
 	weights := make(map[string]uint32)
 	for _, feature := range features {
-		featureWeights(feature, cache, weights)
+		featureWeights(metadataFields(&feature), feature.Aliases, cache, weights)
 	}
 	i := 0
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		featureWeights(features[i%len(features)], cache, weights)
+		f := &features[i%len(features)]
+		featureWeights(metadataFields(f), f.Aliases, cache, weights)
 		if len(weights) == 0 {
 			b.Fatal("empty feature weights")
 		}

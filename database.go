@@ -23,7 +23,7 @@ const (
 	formatMagic   = "GEOCODB1"
 	formatVersion = 1
 	headerSize    = 256
-	recordSize    = 64
+	recordSize    = 52
 	metadataSize  = 44
 	termSize      = 24
 	treeNodeSize  = 32
@@ -147,7 +147,7 @@ func (db *DB) validate() error {
 		db.sections[i] = db.data[off : off+n]
 		end = off + n
 	}
-	if len(db.sections[sRecords]) != int(db.count)*recordSize || len(db.sections[sTerms])%termSize != 0 || len(db.sections[sTree])%treeNodeSize != 0 || len(db.sections[sOrder]) != int(db.count)*4 {
+	if len(db.sections[sRecords]) != int(db.count)*recordSize || len(db.sections[sMetadata]) != int(db.count)*metadataSize || len(db.sections[sTerms])%termSize != 0 || len(db.sections[sTree])%treeNodeSize != 0 || len(db.sections[sOrder]) != int(db.count)*4 {
 		return corrupt("section sizes")
 	}
 	if db.count > 0 && len(db.sections[sTree]) == 0 {
@@ -155,7 +155,7 @@ func (db *DB) validate() error {
 	}
 	for id := uint32(0); id < db.count; id++ {
 		r := db.record(id)
-		if !fits(le.Uint64(r[56:]), uint64(le.Uint32(r[52:])), uint64(len(db.sections[sMetadata]))) || !fits(le.Uint64(r[40:]), uint64(le.Uint32(r[48:])), uint64(len(db.sections[sGeometry]))) {
+		if !fits(le.Uint64(r[40:]), uint64(le.Uint32(r[48:])), uint64(len(db.sections[sGeometry]))) {
 			return corrupt("record offsets")
 		}
 		importance := math.Float32frombits(le.Uint32(r[12:]))
@@ -165,7 +165,7 @@ func (db *DB) validate() error {
 		if !validPoint(recordPoint(r)) || !validBox(readBox(r[24:])) {
 			return corrupt("record coordinates")
 		}
-		if r[8] > 2 || le.Uint32(r[52:]) != metadataSize {
+		if r[8] > 2 {
 			return corrupt("record metadata")
 		}
 	}
@@ -173,10 +173,7 @@ func (db *DB) validate() error {
 	for i := 0; i < len(db.sections[sTerms])/termSize; i++ {
 		r := db.sections[sTerms][i*termSize:]
 		off, n := le.Uint64(r), uint64(le.Uint32(r[8:]))
-		po, pn := le.Uint64(r[16:]), uint64(le.Uint32(r[12:]))*8
-		if pn/8 > 256 {
-			pn += 100 * 8
-		}
+		po, pn := le.Uint64(r[16:]), postingBytes(uint64(le.Uint32(r[12:])))
 		if !fits(off, n, uint64(len(db.sections[sStrings]))) || !fits(po, pn, uint64(len(db.sections[sPostings]))) {
 			return corrupt("term offsets")
 		}
@@ -224,12 +221,19 @@ func (db *DB) Verify() error {
 	for i := 0; i < len(db.sections[sTerms])/termSize; i++ {
 		p := db.posting(i)
 		var prev uint32
-		for j := 0; j < len(p); j += 8 {
-			id := le.Uint32(p[j:])
+		for j := range p.len() {
+			id := p.id(j)
 			if id >= db.count || (j > 0 && id <= prev) {
 				return corrupt("posting order")
 			}
 			prev = id
+		}
+		for _, list := range []postingList{p, db.topPosting(i)} {
+			for j, weight := range list.weights {
+				if weight == 0 || weight > 12 || list.id(j) >= db.count {
+					return corrupt("posting entry")
+				}
+			}
 		}
 	}
 	return nil
@@ -255,11 +259,11 @@ func (db *DB) treeNode(id uint32) treeNode {
 }
 func (db *DB) metadata(id uint32) (Feature, error) {
 	r := db.record(id)
-	off, n := le.Uint64(r[56:]), le.Uint32(r[52:])
+	off := int(id) * metadataSize
 	var f Feature
 	a := &f.Address
 	fields := []*string{&f.Name, &f.Class, &f.Type, &a.HouseNumber, &a.Street, &a.Postcode, &a.City, &a.County, &a.State, &a.Country, &a.CountryCode}
-	b := db.sections[sMetadata][off : off+uint64(n)]
+	b := db.sections[sMetadata][off : off+metadataSize]
 	// Copy all returned fields into one owned backing string. None of the result
 	// strings refer to the mapping, so they remain valid after Close.
 	var values [11][]byte
@@ -307,8 +311,8 @@ func (db *DB) poolBytes(offset uint32) ([]byte, error) {
 	return p[off : off+n], nil
 }
 
-func (db *DB) hasClass(r []byte, class string) (bool, error) {
-	off := le.Uint64(r[56:])
+func (db *DB) hasClass(id uint32, class string) (bool, error) {
+	off := int(id) * metadataSize
 	b, err := db.poolBytes(le.Uint32(db.sections[sMetadata][off+4:]))
 	if err != nil {
 		return false, err
@@ -340,24 +344,22 @@ func (db *DB) termBytes(i int) []byte {
 	off, n := le.Uint64(r), le.Uint32(r[8:])
 	return db.sections[sStrings][off : off+uint64(n)]
 }
-func (db *DB) topPosting(i int) []byte {
+func (db *DB) posting(i int) postingList {
 	r := db.sections[sTerms][i*termSize:]
-	n := uint64(le.Uint32(r[12:]))
-	if n <= 256 {
-		return nil
+	return splitPostings(db.sections[sPostings][le.Uint64(r[16:]):], int(le.Uint32(r[12:])))
+}
+
+func (db *DB) topPosting(i int) postingList {
+	r := db.sections[sTerms][i*termSize:]
+	n := int(le.Uint32(r[12:]))
+	if n <= commonThreshold {
+		return postingList{}
 	}
-	off := le.Uint64(r[16:]) + n*8
-	return db.sections[sPostings][off : off+800]
-}
-func (db *DB) posting(i int) []byte {
-	r := db.sections[sTerms][i*termSize:]
-	off, n := le.Uint64(r[16:]), uint64(le.Uint32(r[12:]))*8
-	return db.sections[sPostings][off : off+n]
+	off := le.Uint64(r[16:]) + uint64(n)*postingSize
+	return splitPostings(db.sections[sPostings][off:], topCount)
 }
 
-type postingEntry struct{ id, weight uint32 }
-
-func featureWeights(f Feature, cache map[string][]string, weights map[string]uint32) {
+func featureWeights(fields [11]string, aliases []string, cache map[string][]string, weights map[string]uint32) {
 	clear(weights)
 	add := func(s string, w uint32) {
 		if s == "" {
@@ -374,19 +376,14 @@ func featureWeights(f Feature, cache map[string][]string, weights map[string]uin
 			weights[t] = max(weights[t], w)
 		}
 	}
-	add(f.Name, 12)
-	for _, a := range f.Aliases {
-		add(a, 9)
+	add(fields[0], 12)
+	for _, alias := range aliases {
+		add(alias, 9)
 	}
-	a := f.Address
-	add(a.HouseNumber, 12)
-	add(a.Street, 10)
-	add(a.Postcode, 8)
-	add(a.City, 3)
-	add(a.County, 2)
-	add(a.State, 2)
-	add(a.Country, 1)
-	add(a.CountryCode, 1)
+	// House number, street, postcode, city, county, state, country and code.
+	for i, w := range [...]uint32{12, 10, 8, 3, 2, 2, 1, 1} {
+		add(fields[3+i], w)
+	}
 }
 
 // Build writes a complete snapshot using streaming sections and a checksummed
@@ -401,26 +398,17 @@ func BuildContext(ctx context.Context, path string, features []Feature) error {
 	return buildAt(ctx, path, features, time.Now())
 }
 
-func buildAt(ctx context.Context, path string, features []Feature, created time.Time) (err error) {
-	if uint64(len(features)) > math.MaxUint32 {
+func buildAt(ctx context.Context, path string, features []Feature, created time.Time) error {
+	return writeSnapshot(ctx, path, &featureList{items: features}, created)
+}
+
+func writeSnapshot(ctx context.Context, path string, src buildSource, created time.Time) (err error) {
+	count := src.len()
+	if uint64(count) > math.MaxUint32 {
 		return fmt.Errorf("geocode: too many features for format v%d", formatVersion)
 	}
-	for i, f := range features {
-		if i%4096 == 0 {
-			if err = checkContext(ctx); err != nil {
-				return err
-			}
-		}
-		if !validPoint(f.Point) || math.IsNaN(f.Importance) || math.IsInf(f.Importance, 0) || f.Importance < 0 || f.Importance > 1 || f.AdminLevel < 0 || f.AdminLevel > 255 {
-			return fmt.Errorf("geocode: invalid feature %d", i)
-		}
-		for _, p := range f.Geometry {
-			for _, v := range p {
-				if !validPoint(v) {
-					return fmt.Errorf("geocode: invalid geometry %d", i)
-				}
-			}
-		}
+	if err = checkContext(ctx); err != nil {
+		return err
 	}
 	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
@@ -437,8 +425,9 @@ func buildAt(ctx context.Context, path string, features []Feature, created time.
 	var h [headerSize]byte
 	copy(h[:8], formatMagic)
 	le.PutUint32(h[8:], formatVersion)
-	le.PutUint32(h[12:], uint32(len(features)))
+	le.PutUint32(h[12:], uint32(count))
 	le.PutUint64(h[184:192], uint64(created.Unix()))
+	bw := bufio.NewWriterSize(io.Discard, 1<<20)
 	writeSection := func(idx int, fn func(io.Writer) error) error {
 		if e := checkContext(ctx); e != nil {
 			return e
@@ -448,7 +437,7 @@ func buildAt(ctx context.Context, path string, features []Feature, created time.
 			return e
 		}
 		hash := crc32.New(castagnoli)
-		bw := bufio.NewWriterSize(io.MultiWriter(contextWriter{ctx, f}, hash), 1024*1024)
+		bw.Reset(io.MultiWriter(contextWriter{ctx, f}, hash))
 		if e = fn(bw); e != nil {
 			return e
 		}
@@ -464,62 +453,48 @@ func buildAt(ctx context.Context, path string, features []Feature, created time.
 		le.PutUint32(h[152+idx*4:], hash.Sum32())
 		return nil
 	}
-	// Fixed records and interned strings keep repeated address context compact.
-	records := make([]byte, len(features)*recordSize)
-	boxes := make([]box, len(features))
-	var goff uint64
-	for i, feat := range features {
-		if i%4096 == 0 {
-			if err = checkContext(ctx); err != nil {
-				return err
-			}
-		}
-		gn := geometrySize(feat.Geometry)
-		if gn > math.MaxUint32 {
-			return errors.New("geocode: feature exceeds format limits")
-		}
-		r := records[i*recordSize:]
-		le.PutUint64(r, uint64(feat.OSMID))
-		switch feat.OSMType {
-		case "node":
-			r[8] = 0
-		case "way":
-			r[8] = 1
-		case "relation":
-			r[8] = 2
-		default:
-			return fmt.Errorf("geocode: unsupported OSM type %q", feat.OSMType)
-		}
-		if feat.Polygon {
-			r[9] = 1
-		}
-		r[10] = byte(feat.AdminLevel)
-		le.PutUint32(r[12:], math.Float32bits(float32(feat.Importance)))
-		le.PutUint32(r[16:], uint32(quant(feat.Point.Lat)))
-		le.PutUint32(r[20:], uint32(quant(feat.Point.Lon)))
-		boxes[i] = featureBox(feat)
-		putBox(r[24:], boxes[i])
-		le.PutUint64(r[40:], goff)
-		le.PutUint32(r[48:], uint32(gn))
-		le.PutUint32(r[52:], metadataSize)
-		le.PutUint64(r[56:], uint64(i)*metadataSize)
-		goff += gn
-	}
-	if err = writeSection(sRecords, func(w io.Writer) error { _, e := w.Write(records); return e }); err != nil {
-		return err
-	}
-	records = nil
-	pool := stringPool{offsets: make(map[string]uint32)}
-	if err = writeSection(sMetadata, func(w io.Writer) error {
-		var b [metadataSize]byte
-		for i, feat := range features {
+	boxes := make([]box, count)
+	if err = writeSection(sRecords, func(w io.Writer) error {
+		var r [recordSize]byte
+		var goff uint64
+		for i := range count {
 			if i%4096 == 0 {
 				if e := checkContext(ctx); e != nil {
 					return e
 				}
 			}
-			a := feat.Address
-			values := []string{feat.Name, feat.Class, feat.Type, a.HouseNumber, a.Street, a.Postcode, a.City, a.County, a.State, a.Country, a.CountryCode}
+			rec, e := src.record(i)
+			if e != nil {
+				return e
+			}
+			boxes[i] = rec.bounds
+			le.PutUint64(r[:], uint64(rec.id))
+			r[8], r[9], r[10] = rec.kind, rec.flags, rec.admin
+			le.PutUint32(r[12:], math.Float32bits(rec.importance))
+			le.PutUint32(r[16:], uint32(quant(rec.point.Lat)))
+			le.PutUint32(r[20:], uint32(quant(rec.point.Lon)))
+			putBox(r[24:], rec.bounds)
+			le.PutUint64(r[40:], goff)
+			le.PutUint32(r[48:], rec.geomLen)
+			goff += uint64(rec.geomLen)
+			if _, e = w.Write(r[:]); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	pool := stringPool{offsets: make(map[string]uint32)}
+	if err = writeSection(sMetadata, func(w io.Writer) error {
+		var b [metadataSize]byte
+		for i := range count {
+			if i%4096 == 0 {
+				if e := checkContext(ctx); e != nil {
+					return e
+				}
+			}
+			values, _ := src.fields(i)
 			for i, v := range values {
 				off, e := pool.add(v)
 				if e != nil {
@@ -535,28 +510,22 @@ func buildAt(ctx context.Context, path string, features []Feature, created time.
 	}); err != nil {
 		return err
 	}
-	if err = writeSection(sGeometry, func(w io.Writer) error {
-		for _, feat := range features {
-			if e := writeGeometry(w, feat.Geometry); e != nil {
-				return e
-			}
-		}
-		return nil
-	}); err != nil {
+	if err = writeSection(sGeometry, src.writeGeometry); err != nil {
 		return err
 	}
-	index := make(map[string][]postingEntry)
+	index := make(map[string]postingList)
 	tokenCache := make(map[string][]string)
 	weights := make(map[string]uint32)
-	for i, feat := range features {
+	for i := range count {
 		if i%4096 == 0 {
 			if err = checkContext(ctx); err != nil {
 				return err
 			}
 		}
-		featureWeights(feat, tokenCache, weights)
+		fields, aliases := src.fields(i)
+		featureWeights(fields, aliases, tokenCache, weights)
 		for term, weight := range weights {
-			index[term] = append(index[term], postingEntry{uint32(i), weight})
+			index[term] = index[term].append(uint32(i), byte(weight))
 		}
 	}
 	terms := make([]string, 0, len(index))
@@ -574,15 +543,12 @@ func buildAt(ctx context.Context, path string, features []Feature, created time.
 			}
 			le.PutUint64(r[:], uint64(so)+4)
 			le.PutUint32(r[8:], uint32(len(term)))
-			le.PutUint32(r[12:], uint32(len(index[term])))
+			le.PutUint32(r[12:], uint32(index[term].len()))
 			le.PutUint64(r[16:], po)
 			if _, e := w.Write(r[:]); e != nil {
 				return e
 			}
-			po += uint64(len(index[term])) * 8
-			if len(index[term]) > 256 {
-				po += 800
-			}
+			po += postingBytes(uint64(index[term].len()))
 		}
 		return nil
 	}); err != nil {
@@ -596,41 +562,13 @@ func buildAt(ctx context.Context, path string, features []Feature, created time.
 	}
 	pool = stringPool{}
 	if err = writeSection(sPostings, func(w io.Writer) error {
-		buf := make([]byte, 64*1024)
 		for _, term := range terms {
 			p := index[term]
-			for len(p) > 0 {
-				n := min(len(p), len(buf)/8)
-				for i, v := range p[:n] {
-					le.PutUint32(buf[i*8:], v.id)
-					le.PutUint32(buf[i*8+4:], v.weight)
-				}
-				if _, e := w.Write(buf[:n*8]); e != nil {
-					return e
-				}
-				p = p[n:]
+			if e := p.write(w); e != nil {
+				return e
 			}
-			// Materialize the exact top 100 for common single-token lookups. This
-			// avoids scanning millions of country/city postings on every request.
-			if entries := index[term]; len(entries) > 256 {
-				idf := math.Log1p(float64(len(features)) / float64(len(entries)))
-				best := make(matches, 0, 100)
-				for _, v := range entries {
-					score := float64(v.weight)*idf + float64(float32(features[v.id].Importance))*10
-					best.offer(match{id: v.id, score: score}, 100)
-				}
-				sort.Slice(best, func(i, j int) bool {
-					if best[i].score == best[j].score {
-						return best[i].id < best[j].id
-					}
-					return best[i].score > best[j].score
-				})
-				for i, v := range best {
-					j := sort.Search(len(entries), func(i int) bool { return entries[i].id >= v.id })
-					le.PutUint32(buf[i*8:], v.id)
-					le.PutUint32(buf[i*8+4:], entries[j].weight)
-				}
-				if _, e := w.Write(buf[:800]); e != nil {
+			if p.len() > commonThreshold {
+				if e := p.top(src).write(w); e != nil {
 					return e
 				}
 			}
@@ -689,40 +627,6 @@ func buildAt(ctx context.Context, path string, features []Feature, created time.
 	}
 	if err = os.Link(tmp, path); err != nil {
 		return fmt.Errorf("geocode: publish new snapshot (destination must not exist): %w", err)
-	}
-	return nil
-}
-func geometrySize(paths [][]Point) uint64 {
-	if len(paths) == 0 {
-		return 0
-	}
-	n := uint64(4)
-	for _, p := range paths {
-		n += 4 + uint64(len(p))*8
-	}
-	return n
-}
-func writeGeometry(w io.Writer, paths [][]Point) error {
-	if len(paths) == 0 {
-		return nil
-	}
-	var b [8]byte
-	le.PutUint32(b[:], uint32(len(paths)))
-	if _, e := w.Write(b[:4]); e != nil {
-		return e
-	}
-	for _, p := range paths {
-		le.PutUint32(b[:], uint32(len(p)))
-		if _, e := w.Write(b[:4]); e != nil {
-			return e
-		}
-		for _, v := range p {
-			le.PutUint32(b[:], uint32(quant(v.Lat)))
-			le.PutUint32(b[4:], uint32(quant(v.Lon)))
-			if _, e := w.Write(b[:]); e != nil {
-				return e
-			}
-		}
 	}
 	return nil
 }

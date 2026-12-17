@@ -1,8 +1,10 @@
 package geocode
 
 import (
+	"cmp"
 	"context"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 
@@ -169,22 +171,23 @@ func (p preparedBoundary) contains(q Point) bool {
 	return inside
 }
 
-func enrichAddresses(ctx context.Context, features []Feature, opts ImportOptions, workers int) error {
-	var boundaries []preparedBoundary
-	var boxes []box
-	for i, f := range features {
-		if f.AdminLevel > 0 && f.Polygon {
-			p := prepareBoundary(i, f)
-			boundaries = append(boundaries, p)
-			boxes = append(boxes, p.bounds)
-		}
+func enrichAddresses(ctx context.Context, features *importStore, opts ImportOptions, workers int) error {
+	boundaries := features.boundaries
+	boxes := make([]box, len(boundaries))
+	// Read-only snapshot before parallel writes to address fields.
+	type admin struct {
+		id         int64
+		level      byte
+		name, code uint32
+	}
+	admins := make([]admin, len(boundaries))
+	for i, p := range boundaries {
+		boxes[i] = p.bounds
+		row := features.row(p.feature)
+		admins[i] = admin{row.id, row.admin, row.refs[fieldName], row.refs[fieldCountryCode]}
 	}
 	tree := buildTree(boxes)
-	// Boundary metadata is copied before parallel mutation of feature addresses.
-	admins := make([]Feature, len(boundaries))
-	for i, p := range boundaries {
-		admins[i] = features[p.feature]
-	}
+	country, code := features.intern(opts.Country), features.intern(opts.CountryCode)
 	jobs := make(chan [2]int, workers)
 	var wg sync.WaitGroup
 	for range workers {
@@ -196,8 +199,8 @@ func enrichAddresses(ctx context.Context, features []Feature, opts ImportOptions
 					if ctx.Err() != nil {
 						return
 					}
-					f := &features[i]
-					a := &f.Address
+					f := features.row(i)
+					a := &f.refs
 					found = found[:0]
 					stack = stack[:0]
 					if len(tree.nodes) > 0 {
@@ -207,7 +210,7 @@ func enrichAddresses(ctx context.Context, features []Feature, opts ImportOptions
 						id := stack[len(stack)-1]
 						stack = stack[:len(stack)-1]
 						n := tree.nodes[id]
-						if !n.bounds.contains(f.Point) {
+						if !n.bounds.contains(f.point) {
 							continue
 						}
 						if n.count == 0 {
@@ -215,55 +218,55 @@ func enrichAddresses(ctx context.Context, features []Feature, opts ImportOptions
 							continue
 						}
 						for _, j := range tree.order[n.start : n.start+n.count] {
-							if boundaries[j].contains(f.Point) {
+							if boundaries[j].contains(f.point) {
 								found = append(found, int(j))
 							}
 						}
 					}
-					sort.Slice(found, func(i, j int) bool {
-						a, b := admins[found[i]], admins[found[j]]
-						if a.AdminLevel == b.AdminLevel {
-							return a.OSMID < b.OSMID
+					slices.SortFunc(found, func(i, j int) int {
+						a, b := admins[i], admins[j]
+						if a.level == b.level {
+							return cmp.Compare(a.id, b.id)
 						}
-						return a.AdminLevel < b.AdminLevel
+						return cmp.Compare(a.level, b.level)
 					})
 					for _, j := range found {
 						b := admins[j]
 						switch {
-						case b.AdminLevel == 2:
-							if a.Country == "" {
-								a.Country = b.Name
+						case b.level == 2:
+							if a[fieldCountry] == 0 {
+								a[fieldCountry] = b.name
 							}
-							if a.CountryCode == "" {
-								a.CountryCode = b.Address.CountryCode
+							if a[fieldCountryCode] == 0 {
+								a[fieldCountryCode] = b.code
 							}
-						case b.AdminLevel == 4:
-							if a.State == "" {
-								a.State = b.Name
+						case b.level == 4:
+							if a[fieldState] == 0 {
+								a[fieldState] = b.name
 							}
-						case b.AdminLevel >= 5 && b.AdminLevel <= 6:
-							if a.County == "" {
-								a.County = b.Name
+						case b.level >= 5 && b.level <= 6:
+							if a[fieldCounty] == 0 {
+								a[fieldCounty] = b.name
 							}
-						case b.AdminLevel >= 7 && b.AdminLevel <= 8:
-							if a.City == "" {
-								a.City = b.Name
+						case b.level >= 7 && b.level <= 8:
+							if a[fieldCity] == 0 {
+								a[fieldCity] = b.name
 							}
 						}
 					}
-					if a.Country == "" {
-						a.Country = opts.Country
+					if a[fieldCountry] == 0 {
+						a[fieldCountry] = country
 					}
-					if a.CountryCode == "" {
-						a.CountryCode = opts.CountryCode
+					if a[fieldCountryCode] == 0 {
+						a[fieldCountryCode] = code
 					}
 				}
 			}
 		})
 	}
-	for lo := 0; lo < len(features); lo += 1024 {
+	for lo := 0; lo < features.len(); lo += 1024 {
 		select {
-		case jobs <- [2]int{lo, min(lo+1024, len(features))}:
+		case jobs <- [2]int{lo, min(lo+1024, features.len())}:
 		case <-ctx.Done():
 			close(jobs)
 			wg.Wait()

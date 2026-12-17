@@ -61,6 +61,7 @@ type iPair struct {
 type oPair struct {
 	Offset  int64
 	Objects []osm.Object
+	Coords  []NodeCoord
 	Err     error
 }
 
@@ -116,12 +117,12 @@ func (dec *decoder) Start(n int) error {
 
 	sizeBuf := make([]byte, 4)
 	headerBuf := make([]byte, maxBlobHeaderSize)
-	blobBuf := make([]byte, maxBlobSize)
+	var blobBuf []byte
 
 	// read OSMHeader
 	// NOTE: if the first block is not a header, i.e. after a restart we need
 	// to decode that block. It gets pushed on the first "input" below.
-	blobHeader, blob, err := dec.readFileBlock(sizeBuf, headerBuf, blobBuf)
+	blobHeader, blob, err := dec.readFileBlock(sizeBuf, headerBuf, &blobBuf)
 	if err != nil {
 		return err
 	}
@@ -176,7 +177,7 @@ func (dec *decoder) Start(n int) error {
 				if p.Err == nil {
 					// send decoded objects or decoding error
 					objects, err := dd.Decode(p.Blob)
-					out = oPair{Offset: p.Offset, Objects: objects, Err: err}
+					out = oPair{Offset: p.Offset, Objects: objects, Coords: dd.coords, Err: err}
 				} else {
 					out = oPair{Err: p.Err} // send input error as is
 				}
@@ -224,7 +225,7 @@ func (dec *decoder) Start(n int) error {
 			i = (i + 1) % n
 
 			offset := dec.bytesRead
-			blobHeader, blob, err = dec.readFileBlock(sizeBuf, headerBuf, blobBuf)
+			blobHeader, blob, err = dec.readFileBlock(sizeBuf, headerBuf, &blobBuf)
 			if err == nil && blobHeader.GetType() != osmDataType {
 				err = fmt.Errorf("unexpected fileblock of type %s", blobHeader.GetType())
 			}
@@ -298,6 +299,12 @@ func (dec *decoder) Next() (osm.Object, error) {
 		}
 
 		if cd.Err == nil {
+			if len(cd.Coords) > 0 {
+				if err := dec.scanner.CollectNodes(cd.Coords); err != nil {
+					return nil, err
+				}
+				cd.Coords = nil
+			}
 			dec.pOffset.Store(dec.cOffset.Load())
 			dec.cOffset.Store(cd.Offset)
 		}
@@ -310,7 +317,7 @@ func (dec *decoder) Next() (osm.Object, error) {
 	return v, dec.cData.Err
 }
 
-func (dec *decoder) readFileBlock(sizeBuf, headerBuf, blobBuf []byte) (*osmpbf.BlobHeader, *osmpbf.Blob, error) {
+func (dec *decoder) readFileBlock(sizeBuf, headerBuf []byte, buf *[]byte) (*osmpbf.BlobHeader, *osmpbf.Blob, error) {
 	blobHeaderSize, err := dec.readBlobHeaderSize(sizeBuf)
 	if err != nil {
 		return nil, nil, err
@@ -322,7 +329,12 @@ func (dec *decoder) readFileBlock(sizeBuf, headerBuf, blobBuf []byte) (*osmpbf.B
 		return nil, nil, err
 	}
 
-	blobBuf = blobBuf[:blobHeader.GetDatasize()]
+	// The header was checked against maxBlobSize before allocating.
+	n := int(blobHeader.GetDatasize())
+	if cap(*buf) < n {
+		*buf = make([]byte, min(maxBlobSize, max(64<<10, n, 2*cap(*buf))))
+	}
+	blobBuf := (*buf)[:n]
 	blob, err := dec.readBlob(blobBuf)
 	if err != nil {
 		return nil, nil, err

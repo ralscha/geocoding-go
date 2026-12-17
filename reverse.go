@@ -112,11 +112,15 @@ func (db *DB) Reverse(ctx context.Context, p Point, opts ReverseOptions) ([]Resu
 			if r[10] > 0 && opts.Class != "boundary" {
 				continue
 			}
-			if metric.lowerBound(readBox(r[24:])) > cutoff {
-				continue
+			if le.Uint32(r[48:]) != 0 {
+				b := readBox(r[24:])
+				gap := max(float64(b.south)/coordScale-p.Lat, p.Lat-float64(b.north)/coordScale)
+				if earthRadius*radians(gap) > cutoff+0.01 || metric.lowerBound(b) > cutoff {
+					continue
+				}
 			}
 			if opts.Class != "" {
-				matches, err := db.hasClass(r, opts.Class)
+				matches, err := db.hasClass(id, opts.Class)
 				if err != nil {
 					return nil, err
 				}
@@ -180,58 +184,94 @@ func (db *DB) distanceWithin(id uint32, p Point, cutoff float64) (float64, error
 	// Longitude's conservative chord bound and latitude's exact angular bound
 	// reject distant segments before any per-segment trigonometry. Containment
 	// still processes every crossing, including segments outside the radius.
+	segment := func(start, end Point, reference float64) {
+		limit := min(cutoff, d)
+		latGap := max(0, max(min(start.Lat, end.Lat)-p.Lat, p.Lat-max(start.Lat, end.Lat)))
+		if latGap*latScale <= limit {
+			ax, bx := wrap(start.Lon-p.Lon), wrap(end.Lon-p.Lon)
+			lonGap := 0.0
+			if math.Abs(ax-bx) <= 180 {
+				lonGap = max(0, max(min(ax, bx), -max(ax, bx)))
+			}
+			if lonGap*lonScale <= limit {
+				d = min(d, segmentDistanceWithCos(p, start, end, cosLat))
+			}
+		}
+		if polygon && rayCrossReference(p, start, end, reference) {
+			inside = !inside
+		}
+	}
 	for range paths {
 		if len(b) < 4 {
 			return 0, corrupt("geometry path")
 		}
 		count := int(le.Uint32(b))
 		b = b[4:]
-		if count > len(b)/8 {
-			return 0, corrupt("geometry points")
-		}
 		if count == 0 {
 			continue
 		}
-		first := Point{float64(int32(le.Uint32(b))) / coordScale, float64(int32(le.Uint32(b[4:]))) / coordScale}
-		prevLat := first.Lat
-		d = min(d, haversineWithCos(p, first, cosLat))
-		for j := 1; j < count; j++ {
-			lat := float64(int32(le.Uint32(b[j*8:]))) / coordScale
-			aLat := prevLat
-			prevLat = lat
-			if aLat < south && lat < south || aLat > north && lat > north {
-				continue
-			}
-			// Longitudes are needed only for segments that survive the latitude
-			// window. Read the preceding longitude here, since it may be skipped.
-			prev := Point{aLat, float64(int32(le.Uint32(b[j*8-4:]))) / coordScale}
-			q := Point{lat, float64(int32(le.Uint32(b[j*8+4:]))) / coordScale}
-			limit := min(cutoff, d)
-			latGap := max(0, max(min(prev.Lat, q.Lat)-p.Lat, p.Lat-max(prev.Lat, q.Lat)))
-			if latGap*latScale <= limit {
-				ax, bx := wrap(prev.Lon-p.Lon), wrap(q.Lon-p.Lon)
-				lonGap := 0.0
-				if math.Abs(ax-bx) <= 180 {
-					lonGap = max(0, max(min(ax, bx), -max(ax, bx)))
+		if len(b) < 8 {
+			return 0, corrupt("geometry first point")
+		}
+		prev := readCoordinate(b)
+		if !prev.valid() {
+			return 0, corrupt("geometry coordinate")
+		}
+		b = b[8:]
+		first := prev.point()
+		if count == 1 {
+			d = min(d, haversineWithCos(p, first, cosLat))
+			continue
+		}
+		for left := count - 1; left > 0; {
+			n := min(left, geometryBlock)
+			left -= n
+			var last coordinate
+			var tail []byte
+			if n == geometryBlock {
+				if len(b) < blockHeader {
+					return 0, corrupt("geometry block header")
 				}
-				if lonGap*lonScale <= limit {
-					d = min(d, segmentDistanceWithCos(p, prev, q, cosLat))
+				lo, hi := int32(le.Uint32(b)), int32(le.Uint32(b[4:]))
+				last = readCoordinate(b[8:])
+				size := int(le.Uint16(b[16:]))
+				b = b[blockHeader:]
+				if !last.valid() || lo > min(prev.lat, last.lat) || hi < max(prev.lat, last.lat) || size > len(b) || size < 2*(geometryBlock-1) || size > 10*(geometryBlock-1) {
+					return 0, corrupt("geometry block")
 				}
+				if float64(hi)/coordScale < south || float64(lo)/coordScale > north {
+					prev = last
+					b = b[size:]
+					continue
+				}
+				b, tail = b[:size], b[size:]
 			}
-			if polygon && rayCrossReference(p, prev, q, first.Lon) {
-				inside = !inside
+			for j := range n {
+				cur := last
+				if j != geometryBlock-1 {
+					var ok bool
+					cur, b, ok = readDelta(b, prev)
+					if !ok {
+						return 0, corrupt("geometry delta")
+					}
+				}
+				a := prev
+				prev = cur
+				if float64(a.lat)/coordScale < south && float64(cur.lat)/coordScale < south || float64(a.lat)/coordScale > north && float64(cur.lat)/coordScale > north {
+					continue
+				}
+				segment(a.point(), cur.point(), first.Lon)
+			}
+			if n == geometryBlock {
+				if len(b) != 0 {
+					return 0, corrupt("geometry block length")
+				}
+				b = tail
 			}
 		}
-		if polygon && count > 1 {
-			last := Point{prevLat, float64(int32(le.Uint32(b[count*8-4:]))) / coordScale}
-			if first != last {
-				d = min(d, segmentDistanceWithCos(p, last, first, cosLat))
-				if rayCrossReference(p, last, first, first.Lon) {
-					inside = !inside
-				}
-			}
+		if polygon && first != prev.point() {
+			segment(prev.point(), first, first.Lon)
 		}
-		b = b[count*8:]
 	}
 	if len(b) != 0 {
 		return 0, corrupt("geometry trailing bytes")

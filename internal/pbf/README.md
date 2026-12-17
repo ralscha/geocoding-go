@@ -10,7 +10,9 @@ and conversion of malformed-data panics into decoder errors. Cancellation stops
 reading and queued decoding promptly; errors are delivered in block order without
 sharing mutable scanner state between goroutines, and progress offsets use atomic
 reads and writes. Object queues and way/relation objects are allocated only when
-needed, avoiding large allocations for blocks skipped by the importer's three passes.
+needed. The importer uses two passes and collects node coordinates in ordered
+batches even when the tag filter discards the full node. Input buffers grow on
+demand within the existing block size limit.
 It always uses Go's standard zlib implementation, without a native dependency.
 Keeping the patch local avoids changing files in the Go module cache. The root
 PBF integration tests exercise dense and ordinary nodes, raw/zlib blocks, unordered

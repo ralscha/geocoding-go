@@ -110,11 +110,11 @@ machine; use `-addr 0.0.0.0:8080` to listen on all network interfaces.
 Import options: `-workers` (defaults to up to 8), `-temp` for temporary disk
 storage, `-country` and `-country-code` for explicit country fallbacks, and
 `-cpuprofile` for a Go CPU profile. Progress and skipped-object counts are printed.
-Temporary node coordinates use 16 bytes per node. During run merging, budget
-roughly twice that disk space plus the final database. Searchable feature
-metadata, geometry, and the text-index builder use RAM proportional to the
-imported feature count. This importer has been measured on the supplied country
-extract, not the full planet.
+The importer scans the PBF twice. Ordered node coordinates need 16 bytes per
+node on temporary storage. Overlapping runs can temporarily double that space
+during merging. The importer removes the coordinate file before building the
+database. Compact feature rows, compressed geometry and the text index still
+use memory proportional to the extract size.
 
 Imports refuse to replace an existing file. Build a new snapshot, validate it,
 then restart the service with the new path. Files are flushed and published with
@@ -273,11 +273,11 @@ task format             # go fix and go fmt
 task upgrade            # upgrade, modernize, format, tidy and verify modules
 task test               # synthetic PBF fixtures; no external dataset needed
 task test:race           # requires a C compiler
-task lint               # requires golangci-lint v2.14.0
+task lint               # requires golangci-lint v2.16.0
 task bench              # synthetic benchmarks, or set GEOCODE_BENCH_DB
 task build              # static executable in dist/
 task run -- --version
-task release:check      # requires GoReleaser v2.18.2 and a Git checkout
+task release:check      # requires GoReleaser v2.20.6 and a Git checkout
 task release:smoke      # six archives, checksum checks and packaged binary tests
 task release:verify     # all pre-release checks, including Docker
 ```
@@ -296,7 +296,10 @@ and checksums with the repository's built-in `GITHUB_TOKEN`.
 
 For real-data benchmarks, set `GEOCODE_BENCH_DB` to your imported database and run
 `task bench -- -count=5`. Compare repeated runs on the same machine and query
-corpus; synthetic timings alone do not establish production latency.
+corpus. To measure import time, heap allocations and database size, set
+`GEOCODE_BENCH_PBF` to an extract and run
+`go test -run '^$' -bench '^BenchmarkImportPBF$' -benchmem -benchtime=1x .`.
+Each iteration creates a temporary database and removes it afterward.
 
 ### First release
 
@@ -322,7 +325,7 @@ task push-tag TAG=v1.0.0
 ```
 
 On Windows, pass `CGO_DIR=C:/w/ws/preblog/cgo/llvm` to `release:verify` for race
-tests. It also requires GoReleaser v2.18.2, golangci-lint v2.14.0, and Docker with
+tests. It also requires GoReleaser v2.20.6, golangci-lint v2.16.0, and Docker with
 a Linux engine. Task downloads pinned actionlint and govulncheck tools.
 GoReleaser requires at least one Git commit even for a local snapshot.
 
@@ -345,7 +348,7 @@ with their documentation. Dependency notices are generated at build time from
 the linked modules. Review licenses and embedded copyright headers when changing
 dependencies or the copied PBF decoder. Database format changes must document
 whether users need to reimport their data. The first public database format is
-v1 (`GEOCODB1`); reimport any development snapshot with a different identifier.
+v1 (`GEOCODB1`).
 
 ## License and OSM data attribution
 

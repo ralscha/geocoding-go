@@ -16,6 +16,7 @@ type dataDecoder struct {
 	scanner *Scanner
 	data    []byte
 	q       []osm.Object
+	coords  []NodeCoord
 
 	// cache objects to save allocations
 	primitiveBlock *osmpbf.PrimitiveBlock
@@ -58,6 +59,7 @@ func (dec *dataDecoder) Decode(blob *osmpbf.Blob) (objects []osm.Object, decodeE
 		}
 	}()
 	dec.q = nil
+	dec.coords = nil
 
 	var err error
 	dec.data, err = getData(blob, dec.data)
@@ -77,7 +79,11 @@ func (dec *dataDecoder) appendObject(object osm.Object) {
 		// A typical populated PrimitiveBlock contains 8k OSM entities. Delay
 		// this allocation until an object is retained: import passes skip most
 		// blocks entirely, and filters may reject every object in a group.
-		dec.q = make([]osm.Object, 0, 8000)
+		capacity := 8000
+		if dec.scanner.CollectNodes != nil {
+			capacity = 64
+		}
+		dec.q = make([]osm.Object, 0, capacity)
 	}
 	dec.q = append(dec.q, object)
 }
@@ -249,6 +255,15 @@ func (dec *dataDecoder) scanPrimitiveGroup(data []byte) error {
 	return msg.Err()
 }
 
+// Keep a pointer-free coordinate batch for way resolution. Only nodes
+// passing the tag filter need their own long-lived osm.Node allocation.
+func (dec *dataDecoder) retainNode(n *osm.Node) bool {
+	if dec.scanner.CollectNodes != nil {
+		dec.coords = append(dec.coords, NodeCoord{int64(n.ID), n.Lat, n.Lon})
+	}
+	return dec.scanner.FilterNode == nil || dec.scanner.FilterNode(n)
+}
+
 func (dec *dataDecoder) scanNode(data []byte) error {
 	var encoded osmpbf.Node
 	if err := proto.Unmarshal(data, &encoded); err != nil {
@@ -273,7 +288,7 @@ func (dec *dataDecoder) scanNode(data []byte) error {
 		}
 		n.Tags = append(n.Tags, osm.Tag{Key: st[k], Value: st[v]})
 	}
-	if dec.scanner.FilterNode == nil || dec.scanner.FilterNode(n) {
+	if dec.retainNode(n) {
 		dec.appendObject(n)
 	}
 	return nil
@@ -424,6 +439,9 @@ func (dec *dataDecoder) extractDenseNodes() error {
 	// just one will stop the GC from cleaning up the whole pre-allocated array.
 	n := &osm.Node{Visible: true}
 
+	if dec.scanner.CollectNodes != nil && dec.coords == nil {
+		dec.coords = make([]NodeCoord, 0, min(8000, len(dec.ids.Data)))
+	}
 	var id, lat, lon, timestamp, changeset int64
 	var uid, usid int32
 	for dec.ids.HasNext() {
@@ -546,7 +564,7 @@ func (dec *dataDecoder) extractDenseNodes() error {
 			}
 		}
 
-		if dec.scanner.FilterNode == nil || dec.scanner.FilterNode(n) {
+		if dec.retainNode(n) {
 			dec.appendObject(n)
 			n = &osm.Node{Visible: true}
 		} else {

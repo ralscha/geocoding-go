@@ -202,3 +202,38 @@ func TestNodeDuplicate(t *testing.T) {
 		t.Fatal("accepted duplicate nodes")
 	}
 }
+
+func TestOrderedRunsAppendAndUnlink(t *testing.T) {
+	c := nodeCollector{dir: t.TempDir()}
+	for i := int64(1); i <= 3; i++ {
+		if err := c.add(i, Point{float64(i), 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(c.runs) != 1 {
+		t.Fatalf("expected a single sorted run, got %d", len(c.runs))
+	}
+	path := c.runs[0].path
+	idx, err := c.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.close()
+	if idx.path != path {
+		t.Fatal("sorted run was copied")
+	}
+	for id := int64(1); id <= 3; id++ {
+		if p, ok := idx.get(id); !ok || p.Lat != float64(id) {
+			t.Fatalf("node %d: %+v", id, p)
+		}
+	}
+	if err := idx.close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("temporary node file retained: %v", err)
+	}
+}

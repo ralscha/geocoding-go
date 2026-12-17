@@ -43,7 +43,7 @@ func TestPrefixSingleTermMatchesExactRanking(t *testing.T) {
 func TestUnionPostingsMatchesReference(t *testing.T) {
 	rng := rand.New(rand.NewPCG(316, 719))
 	for _, partCount := range []int{0, 1, 2, 8, 64, 256} {
-		parts := make([][]byte, partCount)
+		parts := make([]postingList, partCount)
 		weights := make(map[uint32]uint32)
 		for i := range parts {
 			for id := range uint32(400) {
@@ -51,38 +51,36 @@ func TestUnionPostingsMatchesReference(t *testing.T) {
 					continue
 				}
 				weight := uint32(rng.IntN(12) + 1)
-				parts[i] = le.AppendUint32(parts[i], id)
-				parts[i] = le.AppendUint32(parts[i], weight)
+				parts[i] = parts[i].append(id, byte(weight))
 				weights[id] = max(weights[id], weight)
 			}
 		}
-		got, df, err := unionPostings(context.Background(), parts, nil)
-		if err != nil || len(got)/8 != len(weights) || df != len(weights) {
-			t.Fatalf("%d parts: got %d postings, want %d: %v", partCount, len(got)/8, len(weights), err)
+		got, df, err := unionPostings(context.Background(), parts, postingList{})
+		if err != nil || got.len() != len(weights) || df != len(weights) {
+			t.Fatalf("%d parts: got %d postings, want %d: %v", partCount, got.len(), len(weights), err)
 		}
 		var previous uint32
-		for i := 0; i < len(got); i += 8 {
-			id, weight := le.Uint32(got[i:]), le.Uint32(got[i+4:])
+		for i := range got.len() {
+			id, weight := got.id(i), uint32(got.weights[i])
 			if weight != weights[id] || i > 0 && id <= previous {
 				t.Fatalf("%d parts: unexpected posting %d weight %d", partCount, id, weight)
 			}
 			previous = id
 		}
-		var filter []byte
+		var filter postingList
 		filteredCount := 0
 		for id := uint32(0); id < 450; id += 5 {
-			filter = le.AppendUint32(filter, id)
-			filter = le.AppendUint32(filter, 1)
+			filter = filter.append(id, 1)
 			if _, ok := weights[id]; ok {
 				filteredCount++
 			}
 		}
 		filtered, df, err := unionPostings(context.Background(), parts, filter)
-		if err != nil || len(filtered)/8 != filteredCount || df != len(weights) {
-			t.Fatalf("%d filtered parts: got %d postings df %d, want %d df %d: %v", partCount, len(filtered)/8, df, filteredCount, len(weights), err)
+		if err != nil || filtered.len() != filteredCount || df != len(weights) {
+			t.Fatalf("%d filtered parts: got %d postings df %d, want %d df %d: %v", partCount, filtered.len(), df, filteredCount, len(weights), err)
 		}
-		for i := 0; i < len(filtered); i += 8 {
-			id, weight := le.Uint32(filtered[i:]), le.Uint32(filtered[i+4:])
+		for i := range filtered.len() {
+			id, weight := filtered.id(i), uint32(filtered.weights[i])
 			if id%5 != 0 || weight != weights[id] {
 				t.Fatalf("%d filtered parts: unexpected posting %d weight %d", partCount, id, weight)
 			}
@@ -179,22 +177,21 @@ func BenchmarkUnionPostings(b *testing.B) {
 	for _, partCount := range []int{8, 64} {
 		for _, overlap := range []bool{false, true} {
 			b.Run(fmt.Sprintf("parts%d/overlap%t", partCount, overlap), func(b *testing.B) {
-				parts := make([][]byte, partCount)
+				parts := make([]postingList, partCount)
 				for p := range parts {
-					parts[p] = make([]byte, 4096*8)
+					parts[p] = newPostingList(4096)
 					for i := range 4096 {
 						id := i*partCount + p
 						if overlap {
 							id = i + p
 						}
-						le.PutUint32(parts[p][i*8:], uint32(id))
-						le.PutUint32(parts[p][i*8+4:], uint32(p%12+1))
+						parts[p] = parts[p].append(uint32(id), byte(p%12+1))
 					}
 				}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					if _, _, err := unionPostings(context.Background(), parts, nil); err != nil {
+					if _, _, err := unionPostings(context.Background(), parts, postingList{}); err != nil {
 						b.Fatal(err)
 					}
 				}

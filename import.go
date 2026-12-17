@@ -40,9 +40,8 @@ type ImportStats struct {
 	Duration            time.Duration `json:"duration"`
 }
 
-// ImportPBF makes three streaming passes: relation membership, nodes, then
-// ways. This supports arbitrary object ordering without retaining the raw PBF
-// in memory. Node coordinates spill to disk; searchable features stay in RAM.
+// ImportPBF reads nodes and relation memberships together, then resolves
+// selected ways. Both passes support arbitrary ordering of PBF objects.
 func ImportPBF(ctx context.Context, input, output string, opts ImportOptions) (stats ImportStats, err error) {
 	start := time.Now()
 	opts.CountryCode = strings.ToLower(opts.CountryCode)
@@ -71,12 +70,12 @@ func ImportPBF(ctx context.Context, input, output string, opts ImportOptions) (s
 		return stats, err
 	}
 	defer os.RemoveAll(tmp)
-	var features []Feature
+	features := newImportStore()
 	var relations []*osm.Relation
 	needed := make(map[int64]bool)
 	progress := func(stage string, n uint64) {
 		if opts.Progress != nil {
-			opts.Progress(ImportProgress{stage, n, len(features), time.Since(start)})
+			opts.Progress(ImportProgress{stage, n, features.len(), time.Since(start)})
 		}
 	}
 	scan := func(stage string, configure func(*osmpbf.Scanner), visit func(osm.Object) error) error {
@@ -105,7 +104,7 @@ func ImportPBF(ctx context.Context, input, output string, opts ImportOptions) (s
 				return e
 			}
 			count++
-			if count%1000000 == 0 {
+			if s.CollectNodes == nil && count%1000000 == 0 {
 				progress(stage, count)
 			}
 		}
@@ -115,17 +114,39 @@ func ImportPBF(ctx context.Context, input, output string, opts ImportOptions) (s
 		if e = checkContext(ctx); e != nil {
 			return e
 		}
+		if s.CollectNodes != nil {
+			count = stats.Nodes + stats.Relations
+		}
 		progress(stage, count)
 		return nil
 	}
-	err = scan("relations", func(s *osmpbf.Scanner) {
-		s.SkipNodes = true
+	collector := nodeCollector{dir: tmp}
+	const firstPass = "nodes-and-relations"
+	err = scan(firstPass, func(s *osmpbf.Scanner) {
 		s.SkipWays = true
+		s.CollectNodes = func(batch []osmpbf.NodeCoord) error {
+			for _, n := range batch {
+				if e := collector.add(n.ID, Point{n.Lat, n.Lon}); e != nil {
+					return e
+				}
+				stats.Nodes++
+				if stats.Nodes%1000000 == 0 {
+					progress(firstPass, stats.Nodes+stats.Relations)
+				}
+			}
+			return checkContext(ctx)
+		}
+		s.FilterNode = func(n *osm.Node) bool { return interesting(n.Tags) }
 		s.FilterRelation = func(r *osm.Relation) bool {
 			typ := r.Tags.Find("type")
 			return (typ == "boundary" || typ == "multipolygon") && interesting(r.Tags)
 		}
 	}, func(o osm.Object) error {
+		if n, ok := o.(*osm.Node); ok {
+			f := tagFeature(int64(n.ID), "node", n.Tags)
+			f.Point = Point{n.Lat, n.Lon}
+			return features.add(&f)
+		}
 		r := o.(*osm.Relation)
 		relations = append(relations, r)
 		stats.Relations++
@@ -137,25 +158,7 @@ func ImportPBF(ctx context.Context, input, output string, opts ImportOptions) (s
 		return nil
 	})
 	if err != nil {
-		return stats, fmt.Errorf("relations: %w", err)
-	}
-	collector := nodeCollector{dir: tmp}
-	err = scan("nodes", func(s *osmpbf.Scanner) { s.SkipWays = true; s.SkipRelations = true }, func(o osm.Object) error {
-		n := o.(*osm.Node)
-		p := Point{n.Lat, n.Lon}
-		if e := collector.add(int64(n.ID), p); e != nil {
-			return e
-		}
-		stats.Nodes++
-		if interesting(n.Tags) {
-			f := tagFeature(int64(n.ID), "node", n.Tags)
-			f.Point = p
-			features = append(features, f)
-		}
-		return nil
-	})
-	if err != nil {
-		return stats, fmt.Errorf("nodes: %w", err)
+		return stats, fmt.Errorf("nodes and relations: %w", err)
 	}
 	progress("node-index", stats.Nodes)
 	nodes, err := collector.finish()
@@ -191,15 +194,16 @@ func ImportPBF(ctx context.Context, input, output string, opts ImportOptions) (s
 			f.Geometry = [][]Point{points}
 			f.Polygon = w.Nodes[0].ID == w.Nodes[len(w.Nodes)-1].ID && w.Tags.Find("area") != "no" && (w.Tags.Find("highway") == "" || w.Tags.Find("area") == "yes")
 			f.Point = representative(points, f.Polygon)
-			features = append(features, f)
+			return features.add(&f)
 		}
 		return nil
 	})
 	if err != nil {
 		return stats, fmt.Errorf("ways: %w", err)
 	}
-	nodes.close()
-	nodes.data = nil
+	if err = nodes.close(); err != nil {
+		return stats, err
+	}
 	progress("assemble-relations", uint64(len(relations)))
 	for _, r := range relations {
 		if err = checkContext(ctx); err != nil {
@@ -215,23 +219,27 @@ func ImportPBF(ctx context.Context, input, output string, opts ImportOptions) (s
 		f.Polygon = true
 		f.Point = representative(rings[0], true)
 		f.Point = ringsLabel(rings, f.Point.Lat)
-		features = append(features, f)
+		if err = features.add(&f); err != nil {
+			return stats, err
+		}
 	}
 	relations = nil
 	shapes = nil
 	needed = nil
-	progress("address-context", uint64(len(features)))
+	progress("address-context", uint64(features.len()))
 	if err = enrichAddresses(ctx, features, opts, workers); err != nil {
 		return stats, err
 	}
 	if err = checkContext(ctx); err != nil {
 		return stats, err
 	}
-	progress("build-database", uint64(len(features)))
-	err = BuildContext(ctx, output, features)
-	stats.Features = len(features)
+	progress("build-database", uint64(features.len()))
+	features.ids = nil
+	features.boundaries = nil
+	err = writeSnapshot(ctx, output, features, time.Now())
+	stats.Features = features.len()
 	if err == nil {
-		progress("done", uint64(len(features)))
+		progress("done", uint64(features.len()))
 	}
 	return stats, err
 }

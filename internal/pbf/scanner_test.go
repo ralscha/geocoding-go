@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -163,5 +164,51 @@ func BenchmarkDecodeSkippedBlock(b *testing.B) {
 		if _, err := decoder.Decode(blob); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestCoordinateBatchesKeepFilteredNodesInOrder(t *testing.T) {
+	data := testHeader(t)
+	data = append(data, testNodeBlock(t, 9)...)
+	data = append(data, testFileBlock(t, osmDataType, &pb.PrimitiveBlock{
+		Stringtable: &pb.StringTable{S: []string{""}},
+		Primitivegroup: []*pb.PrimitiveGroup{{Dense: &pb.DenseNodes{
+			Id: []int64{2, 3, -4}, Lat: []int64{100, 100, 100}, Lon: []int64{-100, 200, 200},
+		}}},
+	})...)
+	data = append(data, testNodeBlock(t, 8)...)
+	for _, workers := range []int{1, 4} {
+		s := New(context.Background(), bytes.NewReader(data), workers)
+		var coords []NodeCoord
+		s.CollectNodes = func(batch []NodeCoord) error { coords = append(coords, batch...); return nil }
+		s.FilterNode = func(n *osm.Node) bool { return n.ID == 5 }
+		var ids []osm.NodeID
+		for s.Scan() {
+			ids = append(ids, s.Object().(*osm.Node).ID)
+		}
+		if err := s.Err(); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		if !slices.Equal(ids, []osm.NodeID{5}) || len(coords) != 5 {
+			t.Fatalf("ids %v coordinates %v", ids, coords)
+		}
+		for i, id := range []int64{9, 2, 5, 1, 8} {
+			if coords[i].ID != id {
+				t.Fatalf("coordinates out of order: %v", coords)
+			}
+		}
+		if coords[2].Lat != 0.00002 || coords[2].Lon != 0.00001 {
+			t.Fatalf("delta decoding: %v", coords[2])
+		}
+	}
+}
+
+func TestCoordinateCollectorError(t *testing.T) {
+	s := New(context.Background(), bytes.NewReader(append(testHeader(t), testNodeBlock(t, 1)...)), 2)
+	defer s.Close()
+	s.CollectNodes = func([]NodeCoord) error { return io.ErrClosedPipe }
+	if s.Scan() || !errors.Is(s.Err(), io.ErrClosedPipe) {
+		t.Fatalf("collector error: %v", s.Err())
 	}
 }

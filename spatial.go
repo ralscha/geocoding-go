@@ -39,6 +39,10 @@ func wrap(x float64) float64 {
 	if x >= -180 && x <= 180 {
 		return x
 	}
+	return wrapLarge(x)
+}
+
+func wrapLarge(x float64) float64 {
 	if x > 180 && x <= 540 {
 		return x - 360
 	}
@@ -53,8 +57,16 @@ func haversine(a, b Point) float64 {
 
 // Geometry scans reuse the query latitude's cosine across all segments.
 func haversineWithCos(a, b Point, cosLat float64) float64 {
-	x, y := radians(b.Lat-a.Lat)/2, radians(wrap(b.Lon-a.Lon))/2
-	h := math.Sin(x)*math.Sin(x) + cosLat*math.Cos(radians(b.Lat))*math.Sin(y)*math.Sin(y)
+	return haversineMeters(haversineValue(a, b, cosLat))
+}
+
+func haversineValue(a, b Point, cosLat float64) float64 {
+	x := math.Sin(radians(b.Lat-a.Lat) / 2)
+	y := math.Sin(radians(wrap(b.Lon-a.Lon)) / 2)
+	return x*x + cosLat*math.Cos(radians(b.Lat))*y*y
+}
+
+func haversineMeters(h float64) float64 {
 	return 2 * earthRadius * math.Asin(math.Sqrt(min(1, max(0, h))))
 }
 
@@ -130,7 +142,8 @@ func segmentDistanceWithCos(p, a, b Point, cosLat float64) float64 {
 		t = max(0, min(1, -(ax*cosLat*dx+(a.Lat-p.Lat)*dy)/d))
 	}
 	q := Point{Lat: a.Lat + t*(b.Lat-a.Lat), Lon: wrap(p.Lon + ax + t*(bx-ax))}
-	return min(haversineWithCos(p, q, cosLat), min(haversineWithCos(p, a, cosLat), haversineWithCos(p, b, cosLat)))
+	// Compare the haversines first. The conversion to metres is monotonic.
+	return haversineMeters(min(haversineValue(p, q, cosLat), haversineValue(p, a, cosLat), haversineValue(p, b, cosLat)))
 }
 
 func insideRing(p Point, ring []Point) bool {

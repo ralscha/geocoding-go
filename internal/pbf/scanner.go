@@ -9,6 +9,12 @@ import (
 
 var _ osm.Scanner = &Scanner{}
 
+// NodeCoord contains the data needed for way resolution independent of tags.
+type NodeCoord struct {
+	ID       int64
+	Lat, Lon float64
+}
+
 // Scanner provides a convenient interface reading a stream of osm data
 // from a file or url. Successive calls to the Scan method will step through the data.
 //
@@ -30,6 +36,11 @@ type Scanner struct {
 	// decoder, there are `procs` number of concurrent decoders.
 	// Elements can be stored if the function returns true. Memory is
 	// reused if the filter returns false.
+	// CollectNodes receives every coordinate (even filtered-out nodes) in
+	// file order, once per populated block, on the Scan caller's goroutine.
+	// The callback runs before the block's retained objects are returned.
+	CollectNodes func([]NodeCoord) error
+
 	FilterNode     func(*osm.Node) bool
 	FilterWay      func(*osm.Way) bool
 	FilterRelation func(*osm.Relation) bool
