@@ -74,6 +74,15 @@ reduce trigonometric work while preserving polygon crossings and holes.
 Dateline crossings get conservative longitude bounds. Haversine-based corner
 bounds avoid precision loss at short distances.
 
+On Go 1.28 with hardware SIMD, a full block that survives the header test
+is decoded into two 65-element int32 arrays on the stack. Adjacent loads
+compare both endpoints of each segment with a conservatively rounded query
+window. A group can be skipped only if every segment misses the window and
+none can cross the polygon ray. The same scalar code computes exact distances
+and containment for the remaining groups. Short tails, unbounded scans and
+features extending more than 90 degrees in longitude from the query use the
+scalar loop throughout. The database layout is unchanged.
+
 A typed heap and stack buffer handle spatial visits. Class filters compare the
 mapped class directly and only returned results need full metadata. Queries
 run concurrently under a shared read lock that coordinates mapping lifetime

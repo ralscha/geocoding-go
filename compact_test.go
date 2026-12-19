@@ -102,6 +102,7 @@ func TestMalformedDeltaGeometry(t *testing.T) {
 	original := db.sections[sGeometry]
 	for _, edit := range []func([]byte){
 		func(b []byte) { le.PutUint16(b[16+16:], 65535) },
+		func(b []byte) { le.PutUint16(b[16+16:], 2*(geometryBlock-1)+1) },
 		func(b []byte) { le.PutUint32(b[16+8:], 1000000000) },
 		func(b []byte) {
 			for j := range 10 {
@@ -113,8 +114,10 @@ func TestMalformedDeltaGeometry(t *testing.T) {
 	} {
 		db.sections[sGeometry] = bytes.Clone(original)
 		edit(db.sections[sGeometry])
-		if _, err := db.distance(0, Point{}); err == nil {
-			t.Fatal("accepted malformed geometry")
+		for _, cutoff := range []float64{1000, math.Inf(1)} {
+			if _, err := db.distanceWithin(0, Point{}, cutoff); err == nil {
+				t.Fatalf("accepted malformed geometry at cutoff %g", cutoff)
+			}
 		}
 	}
 }

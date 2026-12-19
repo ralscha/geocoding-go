@@ -2,6 +2,8 @@ module github.com/ralscha/geocoding-go
 
 go 1.27.5
 
+toolchain go1.28rc1
+
 require (
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/paulmach/osm v0.9.0

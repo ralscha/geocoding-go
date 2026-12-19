@@ -153,6 +153,37 @@ func (db *DB) distance(id uint32, p Point) (float64, error) {
 	return db.distanceWithin(id, p, math.Inf(1))
 }
 
+const latScale = earthRadius * math.Pi / 180
+
+type geometryScan struct {
+	point            Point
+	cutoff, distance float64
+	cosLat, lonScale float64
+	polygon, inside  bool
+}
+
+// Longitude's conservative chord bound and latitude's exact angular bound
+// reject distant segments before any per-segment trigonometry. Containment
+// still processes every crossing, including segments outside the radius.
+func (s *geometryScan) segment(start, end Point, reference float64) {
+	p := s.point
+	limit := min(s.cutoff, s.distance)
+	latGap := max(0, max(min(start.Lat, end.Lat)-p.Lat, p.Lat-max(start.Lat, end.Lat)))
+	if latGap*latScale <= limit {
+		ax, bx := wrap(start.Lon-p.Lon), wrap(end.Lon-p.Lon)
+		lonGap := 0.0
+		if math.Abs(ax-bx) <= 180 {
+			lonGap = max(0, max(min(ax, bx), -max(ax, bx)))
+		}
+		if lonGap*s.lonScale <= limit {
+			s.distance = min(s.distance, segmentDistanceWithCos(p, start, end, s.cosLat))
+		}
+	}
+	if s.polygon && rayCrossReference(p, start, end, reference) {
+		s.inside = !s.inside
+	}
+}
+
 func (db *DB) distanceWithin(id uint32, p Point, cutoff float64) (float64, error) {
 	r := db.record(id)
 	off, n := le.Uint64(r[40:]), uint64(le.Uint32(r[48:]))
@@ -168,39 +199,17 @@ func (db *DB) distanceWithin(id uint32, p Point, cutoff float64) (float64, error
 	if paths > len(b)/4 {
 		return 0, corrupt("geometry paths")
 	}
-	d := math.Inf(1)
-	inside := false
-	polygon := r[9]&1 != 0
-	cosLat := math.Cos(radians(p.Lat))
 	bb := readBox(r[24:])
 	maxLat := max(math.Abs(p.Lat), max(math.Abs(float64(bb.south)/coordScale), math.Abs(float64(bb.north)/coordScale)))
-	lonScale := earthRadius * 2 / 180 * math.Cos(radians(maxLat))
-	latScale := earthRadius * math.Pi / 180
+	scan := geometryScan{
+		point: p, cutoff: cutoff, distance: math.Inf(1), polygon: r[9]&1 != 0,
+		cosLat: math.Cos(radians(p.Lat)), lonScale: earthRadius * 2 / 180 * math.Cos(radians(maxLat)),
+	}
 	// A segment wholly north or south of this window can neither approach
 	// the query nor cross its containment ray. Pad by a coordinate unit so
 	// floating-point rounding cannot exclude a segment on the radius.
 	latRadius := max(0, cutoff)/latScale + 1/coordScale
 	south, north := p.Lat-latRadius, p.Lat+latRadius
-	// Longitude's conservative chord bound and latitude's exact angular bound
-	// reject distant segments before any per-segment trigonometry. Containment
-	// still processes every crossing, including segments outside the radius.
-	segment := func(start, end Point, reference float64) {
-		limit := min(cutoff, d)
-		latGap := max(0, max(min(start.Lat, end.Lat)-p.Lat, p.Lat-max(start.Lat, end.Lat)))
-		if latGap*latScale <= limit {
-			ax, bx := wrap(start.Lon-p.Lon), wrap(end.Lon-p.Lon)
-			lonGap := 0.0
-			if math.Abs(ax-bx) <= 180 {
-				lonGap = max(0, max(min(ax, bx), -max(ax, bx)))
-			}
-			if lonGap*lonScale <= limit {
-				d = min(d, segmentDistanceWithCos(p, start, end, cosLat))
-			}
-		}
-		if polygon && rayCrossReference(p, start, end, reference) {
-			inside = !inside
-		}
-	}
 	for range paths {
 		if len(b) < 4 {
 			return 0, corrupt("geometry path")
@@ -220,7 +229,7 @@ func (db *DB) distanceWithin(id uint32, p Point, cutoff float64) (float64, error
 		b = b[8:]
 		first := prev.point()
 		if count == 1 {
-			d = min(d, haversineWithCos(p, first, cosLat))
+			scan.distance = min(scan.distance, haversineWithCos(p, first, scan.cosLat))
 			continue
 		}
 		for left := count - 1; left > 0; {
@@ -239,7 +248,15 @@ func (db *DB) distanceWithin(id uint32, p Point, cutoff float64) (float64, error
 				if !last.valid() || lo > min(prev.lat, last.lat) || hi < max(prev.lat, last.lat) || size > len(b) || size < 2*(geometryBlock-1) || size > 10*(geometryBlock-1) {
 					return 0, corrupt("geometry block")
 				}
-				if float64(hi)/coordScale < south || float64(lo)/coordScale > north {
+				done := float64(hi)/coordScale < south || float64(lo)/coordScale > north
+				if !done {
+					var err error
+					done, err = scan.tryVectorBlock(b[:size], prev, last, bb, first.Lon)
+					if err != nil {
+						return 0, err
+					}
+				}
+				if done {
 					prev = last
 					b = b[size:]
 					continue
@@ -260,7 +277,7 @@ func (db *DB) distanceWithin(id uint32, p Point, cutoff float64) (float64, error
 				if float64(a.lat)/coordScale < south && float64(cur.lat)/coordScale < south || float64(a.lat)/coordScale > north && float64(cur.lat)/coordScale > north {
 					continue
 				}
-				segment(a.point(), cur.point(), first.Lon)
+				scan.segment(a.point(), cur.point(), first.Lon)
 			}
 			if n == geometryBlock {
 				if len(b) != 0 {
@@ -269,17 +286,17 @@ func (db *DB) distanceWithin(id uint32, p Point, cutoff float64) (float64, error
 				b = tail
 			}
 		}
-		if polygon && first != prev.point() {
-			segment(prev.point(), first, first.Lon)
+		if scan.polygon && first != prev.point() {
+			scan.segment(prev.point(), first, first.Lon)
 		}
 	}
 	if len(b) != 0 {
 		return 0, corrupt("geometry trailing bytes")
 	}
-	if inside {
+	if scan.inside {
 		return 0, nil
 	}
-	return d, nil
+	return scan.distance, nil
 }
 func rayCrossReference(p, a, b Point, reference float64) bool {
 	if (a.Lat > p.Lat) == (b.Lat > p.Lat) {

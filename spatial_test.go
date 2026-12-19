@@ -152,6 +152,55 @@ func TestGeometryLatitudeWindow(t *testing.T) {
 	}
 }
 
+func TestGeometryBlockCrossings(t *testing.T) {
+	// Only one segment crosses the query. Move it through every lane, the
+	// restart point between blocks, and the short tail after the last block.
+	const segments = 2*geometryBlock + 3
+	var features []Feature
+	for i := range segments {
+		path := make([]Point, segments+1)
+		for j := range path {
+			path[j] = Point{-1, -1}
+			if j > i {
+				path[j] = Point{1, 1}
+			}
+		}
+		features = append(features, Feature{OSMType: "way", OSMID: int64(i + 1), Geometry: [][]Point{path}})
+	}
+	db := testDB(t, features)
+	for i := range features {
+		if d, err := db.distanceWithin(uint32(i), Point{}, 0); err != nil || d != 0 {
+			t.Fatalf("missed crossing at segment %d: distance %g, %v", i, d, err)
+		}
+	}
+}
+
+func TestGeometryBlockContainment(t *testing.T) {
+	// Both east edges cross the ray far beyond the radius. Closing the rings
+	// implicitly and preserving the hole must work even at a zero cutoff.
+	ring := func(r float64) []Point {
+		points := make([]Point, geometryBlock+1)
+		for i := range points {
+			points[i] = Point{-r, -r}
+		}
+		points[geometryBlock-2] = Point{-r, r}
+		points[geometryBlock-1] = Point{r, r}
+		points[geometryBlock] = Point{r, -r}
+		return points
+	}
+	f := Feature{OSMType: "way", Polygon: true, Geometry: [][]Point{ring(2), ring(1)}}
+	db := testDB(t, []Feature{f})
+	for _, p := range []Point{{0, 0}, {0, 1.5}, {0, -1.5}, {0, 2.5}, {0, 1}, {0, -2}} {
+		want := geometryDistance(p, f)
+		for _, cutoff := range []float64{0, want, math.Nextafter(want, math.Inf(1))} {
+			got, err := db.distanceWithin(0, p, cutoff)
+			if err != nil || want <= cutoff && got != want || want > cutoff && got <= cutoff {
+				t.Fatalf("point %+v cutoff %g: got %g, want %g (%v)", p, cutoff, got, want, err)
+			}
+		}
+	}
+}
+
 func BenchmarkGeometryTraversal(b *testing.B) {
 	centre := Point{47.37, 8.54}
 	ring := make([]Point, 8193)

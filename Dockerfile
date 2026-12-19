@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM golang:1.27.5-alpine AS build
+# Use the toolchain selected by go.mod in the builder as well.
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download

@@ -63,6 +63,11 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: go test -count=1 ./...
+      - name: Test scalar geometry fallback
+        env:
+          CGO_ENABLED: '0'
+          GODEBUG: simd=0
+        run: go test -count=1 .
       - name: Build snapshot archives
         uses: goreleaser/goreleaser-action@v7.3.0
         with:

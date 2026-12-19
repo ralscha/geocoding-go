@@ -134,6 +134,13 @@ go build -trimpath -o bin/geocode ./cmd/geocode
 Use `./bin/geocode` in place of `./geocode` in the commands above. Database files,
 binaries, and input extracts are ignored by Git.
 
+The checkout and Docker builder select Go 1.28rc1 through the `toolchain`
+directive. This is a prerelease. On Go 1.28, reverse queries use the standard
+[`simd` package](https://tip.golang.org/doc/go1.28#simd) automatically on
+supported CPUs. No experiment flag or database rebuild is needed. The minimum
+Go version remains 1.27.5. Using that compiler with `GOTOOLCHAIN=local` builds
+the scalar implementation.
+
 ## HTTP
 
 ```text
@@ -300,6 +307,15 @@ corpus. To measure import time, heap allocations and database size, set
 `GEOCODE_BENCH_PBF` to an extract and run
 `go test -run '^$' -bench '^BenchmarkImportPBF$' -benchmem -benchtime=1x .`.
 Each iteration creates a temporary database and removes it afterward.
+
+### SIMD benchmarks
+
+On Windows ARM64, the Go 1.28rc1 vector filter reduced median traversal time
+by 28% for an 8,192-segment line and 31% for a similarly sized polygon, compared
+with the previous code on the same compiler. Both scans still allocated zero
+heap bytes. Mixed reverse queries on the Liechtenstein extract showed no
+statistically significant change. See the [measurements and reproduction
+steps](benchmarks/simd/go1.28rc1.md) for the scalar and Go 1.27 controls.
 
 ### First release
 
